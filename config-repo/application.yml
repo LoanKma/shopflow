@@ -16,6 +16,8 @@ spring:
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
 
 eureka:
+  instance:
+    prefer-ip-address: true
   client:
     service-url:
       defaultZone: ${EUREKA_URL:http://localhost:8761/eureka}

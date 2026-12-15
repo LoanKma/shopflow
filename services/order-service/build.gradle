@@ -47,6 +47,7 @@ dependencies {
     runtimeOnly 'org.springframework.boot:spring-boot-h2console'
     // Pour passer à PostgreSQL : voir le commentaire dans config-repo/<service>.yml
     runtimeOnly 'org.postgresql:postgresql'
+    runtimeOnly 'com.mysql:mysql-connector-j'
 
     // Spring Cloud : configuration lue dans le Config Server, inscription dans Eureka
     implementation 'org.springframework.cloud:spring-cloud-starter-config'

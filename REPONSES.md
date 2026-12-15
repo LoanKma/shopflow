@@ -190,3 +190,91 @@ Après un `git rebase`, l'historique local ne suit plus celui de la branche dist
 - `--force-with-lease` n'écrase la branche que si elle est **encore dans l'état que l'on a vu** lors du dernier `git fetch`. Si quelqu'un a poussé depuis, le push est refusé : on récupère d'abord son travail, puis on recommence.
 
 `--force-with-lease` est donc un « force prudent » : il protège le travail du binôme.
+
+## Partie 4 - Tout lancer avec Docker
+
+### Q4.1 Pourquoi deux étapes ? Comparez la taille des deux images avec docker images.
+
+Un Dockerfile multi-étapes sépare **l'environnement de compilation** de **l'environnement d'exécution** :
+- **Étape 1 (`eclipse-temurin:25-jdk`)** : contient le JDK complet, le code source, Gradle et le cache des dépendances téléchargées. Elle sert uniquement à produire le `.jar` exécutable.
+- **Étape 2 (`eclipse-temurin:25-jre-alpine`)** : ne contient que le JRE minimal sur Alpine Linux et le fichier `app.jar` copié depuis l'étape 1.
+
+On obtient une image **beaucoup plus légère** (entre 393 Mo pour `config-server` et 523 Mo pour `order-service` sur `25-jre-alpine`, contre plus de 700–900 Mo si l'on conservait l'image `25-jdk` avec Gradle et le cache) et **plus sûre** (surface d'attaque réduite : pas de compilateur, pas de code source ni d'outils de build en production).
+
+### Q4.2 Pourquoi ne pas simplement copier dans l'image le JAR compilé sur votre machine ?
+
+- **Reproductibilité** : compiler dans Docker garantit que tout le monde (binôme, enseignant, serveur CI/CD) compile avec exactement la même version de Java (JDK 25) et de Gradle, indépendamment de l'OS ou de la configuration locale.
+- **Fiabilité** : on évite d'empaqueter par erreur un vieux JAR oublié dans `build/libs/` ou un JAR compilé avec des fichiers non commités.
+- **Autonomie** : un simple `docker compose up -d --build` suffit sur une machine propre qui n'a même pas de JDK installé.
+
+### Q4.3 Chaque service a son utilisateur MySQL, qui n'a de droits que sur sa propre base. Qu'est-ce que cela empêche ? Pourquoi est-ce important dans une architecture microservices ?
+
+Cela empêche un service de **lire ou modifier directement les tables d'un autre service** (vérifié avec l'utilisateur `order` qui reçoit `Access denied` sur `catalog_db`).
+
+En microservices, chaque service est propriétaire de ses données (*Database per Service*). Si un service accédait directement à la base d'un autre, un changement de schéma dans l'un casserait l'autre : on recréerait un couplage fort invisible. Les échanges doivent obligatoirement passer par les API ou par événements Kafka.
+
+### Q4.4 On a mis les quatre bases sur un seul serveur MySQL. Donnez un avantage de ce choix pour le TP, et un risque si on gardait ce choix en production.
+
+- **Avantage pour le TP** : économie importante de RAM et de CPU (un seul conteneur MySQL au lieu de quatre) et configuration plus simple dans `docker-compose.yml`.
+- **Risque en production** : c'est un **point de défaillance unique (SPOF)** et un goulot d'étranglement partagé. Si le serveur MySQL tombe, est saturé par les requêtes lourdes d'un service ou doit être redémarré pour une mise à jour, **les quatre microservices tombent en même temps**.
+
+### Q4.5 À la partie 2, l'import du Config Server est optional:. Que se passerait-il dans Docker si un service démarrait avant le Config Server ? Et s'il démarrait avant MySQL ? Pourquoi la condition service_healthy règle-t-elle les deux problèmes ?
+
+- **Avant le Config Server** : à cause de `optional:`, le service ne plante pas au démarrage mais **ignore la configuration distante** (`*-docker.yml`, `application.yml`). Il démarre alors avec sa config par défaut (base H2 en mémoire au lieu de MySQL, mauvaises URLs Eureka/Kafka).
+- **Avant MySQL** : le service tente de se connecter à `mysql:3306` alors que le serveur n'accepte pas encore de connexions (ou que `init.sql` n'a pas terminé), ce qui provoque une erreur fatale au démarrage.
+- **Avec `condition: service_healthy`** : Docker attend que les `healthcheck` de `config-server` (`/actuator/health`) et de `mysql` (`mysqladmin ping -h 127.0.0.1`) réussissent avant de lancer les services métier, garantissant que les deux sont réellement prêts.
+
+### Q4.6 Pourquoi --scale échoue-t-il si le service a un container_name ou publie un port ?
+
+- **`container_name`** : un nom de conteneur doit être **unique** sur un hôte Docker. Impossible de créer deux conteneurs avec le même nom fixe.
+- **`ports:` (port hôte fixe)** : deux conteneurs ne peuvent pas écouter en même temps sur le **même port de la machine hôte** (conflit `port is already allocated`). Sans `ports:`, chaque réplique écoute sur son propre port interne sur son IP Docker, et la Gateway + Eureka répartissent la charge.
+
+### Q4.7 Quelle différence entre docker compose down et docker compose down -v pour vos données ? Pourquoi les bases H2 n'avaient-elles pas ce problème… ni cet avantage ?
+
+- **`docker compose down`** : arrête et supprime les conteneurs et le réseau, mais **conserve le volume nommé `mysql-data`**. Au prochain `up -d`, toutes les commandes et produits créés sont toujours là.
+- **`docker compose down -v`** : supprime **aussi les volumes**. Toutes les données MySQL sont effacées et `init.sql` sera réexécuté au prochain démarrage.
+- **H2 en mémoire** : les données vivent uniquement dans la RAM de la JVM. On n'a donc jamais à nettoyer de volume, mais **toutes les données sont perdues à chaque redémarrage** du service.
+
+## Partie 5 - Bilan et synthèse
+
+### Q5.1 Dessinez la plateforme finale : les huit projets, Kafka, MySQL et ses quatre bases, et une flèche par communication. Distinguez les flèches synchrones et asynchrones.
+
+```text
+                        [Client / Bruno]
+                               │ (HTTP synchrone :8080)
+                               ▼
+                       ┌───────────────┐
+                       │    Gateway    │ ◄──── (HTTP synchrone) ────► [Config Server :8888]
+                       │    (:8080)    │ ◄──── (HTTP synchrone) ────► [Discovery / Eureka :8761]
+                       └───────┬───────┘
+         ┌───────────┬─────────┼─────────┬──────────────┐ (HTTP synchrone via lb://)
+         ▼           ▼         ▼         ▼              ▼
+  ┌───────────┐ ┌─────────┐ ┌─────────┐ ┌───────────┐ ┌──────────────┐
+  │  catalog  │◄┤  order  │ │inventory│ │  payment  │ │ notification │
+  │  (:8081)  │ │ (:8082) │ │ (:8083) │ │  (:8084)  │ │   (:8085)    │
+  └─────┬─────┘ └─┬─────┬─┘ └─▲─────┬─┘ └─────┬─────┘ └──────▲───────┘
+        │  Feign  │     │     │     │         │              │
+        │(sync +  │     │(async)    │         │       (async)│
+        │ CB/Retry)     ▼     │     │         │              │
+        │         ┌───────────┴─────┴─────────┴──────────────┘
+        │         │        Kafka (topic: order-events)  ◄── [Kafka UI :8090]
+        │         │
+        ▼         ▼           ▼               ▼
+  ┌───────────────────────────────────────────────────┐
+  │                 MySQL (:3306)                     │
+  │ [catalog_db] [order_db] [inventory_db] [payment_db]
+  └───────────────────────────────────────────────────┘
+```
+
+*(Tous les microservices + Gateway lisent leur config au démarrage sur **Config Server** et s'enregistrent dans **Eureka** en synchrone. Seuls les échanges `order-service → Kafka → inventory-service / notification-service` sont **asynchrones**.)*
+
+### Q5.2 Le catalogue est toujours appelé en synchrone. Proposez un moyen de supprimer ce dernier couplage, et dites ce qu'on y perd.
+
+- **Moyen** : faire publier par `catalog-service` des événements Kafka (`product-events` : `CREATED`, `UPDATED`, `DEACTIVATED`) que `order-service` consomme pour maintenir une **copie locale (vue matérialisée)** des produits (id, nom, prix, actif) dans sa propre base `order_db`.
+- **Ce qu'on y perd** : la **cohérence forte immédiate** (on passe en *cohérence éventuelle* : un changement de prix ou une désactivation met un court instant à se propager dans `order-service`, avec risque de commander un produit tout juste désactivé ou à l'ancien prix), ainsi qu'une complexité accrue (duplication des données et gestion de la synchronisation).
+
+### Q5.3 Parmi les quatre parties, laquelle a le plus amélioré la disponibilité de ShopFlow ? Justifiez avec un test Bruno que vous avez fait.
+
+La **Partie 3 (communication asynchrone avec Kafka)** est celle qui a le plus amélioré la disponibilité fonctionnelle de bout en bout, complétée par la **Partie 1 (Circuit Breaker)** pour les appels synchrones :
+- Avec **Kafka**, une panne complète de `notification-service` ou d'`inventory-service` n'empêche plus du tout de passer commande : lors du test, avec `notification-service` arrêté (`docker compose stop notification-service`), les requêtes `POST /api/v1/orders` dans Bruno ont continué à répondre **201 Created**, et tous les e-mails ont été rattrapés automatiquement au redémarrage.
+- La **Partie 1 (Resilience4j)** protège `order-service` quand `catalog-service` tombe (passage à `OPEN`, réponses `503` immédiates et `GET /api/v1/orders/{id}` toujours en `200`), mais sans permettre de créer de nouvelles commandes tant que le catalogue est arrêté.
